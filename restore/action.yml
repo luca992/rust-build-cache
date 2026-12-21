@@ -1,0 +1,106 @@
+name: Restore Rust build cache
+description: >-
+  Restores the newest cargo build saved for this branch, or for a pull request's base branch, and gives
+  unchanged source files back the times that build saw, so cargo rebuilds only what changed.
+
+inputs:
+  key-prefix:
+    description: Names the cache, so jobs that build differently, such as tests and lint, keep separate caches.
+    default: rust-build
+  workspace:
+    description: The cargo workspace directory, relative to `$GITHUB_WORKSPACE`.
+    default: .
+  target-dir:
+    description: Cargo's target directory, relative to the workspace.
+    default: target
+  extra-paths:
+    description: More paths to cache, one per line, such as tools installed with `cargo install`.
+    default: ''
+  clippy:
+    description: >-
+      Keeps the cached time of the workspace's root Cargo.toml, which Clippy records as an input of every
+      crate it checks. Set it in jobs that run Clippy.
+    default: 'false'
+  sqlx:
+    description: >-
+      Rebuilds the crates that use sqlx query or migrate macros when a migrations directory changes, since
+      cargo tracks neither the database schema nor the embedded migrations.
+    default: 'false'
+
+outputs:
+  cache-hit:
+    description: Whether the restored cache was saved for this exact commit.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  restored-key:
+    description: The key of the restored cache, empty when none was found.
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Name the cache and the paths it holds
+      id: names
+      shell: bash
+      working-directory: ${{ inputs.workspace }}
+      env:
+        KEY_PREFIX: ${{ inputs.key-prefix }}
+        TARGET_DIR: ${{ inputs.target-dir }}
+        EXTRA_PATHS: ${{ inputs.extra-paths }}
+      run: |
+        rustc_version=$(rustc -vV)
+        toolchain=$(sed -n 's/^commit-hash: //p' <<< "$rustc_version" | cut -c1-12)
+        if [ -z "$toolchain" ] || [ "$toolchain" = unknown ]; then
+          toolchain=$(sed -n 's/^release: //p' <<< "$rustc_version")
+        fi
+        workspace=$(pwd)
+        state="$RUNNER_TEMP/rust-build-cache/$KEY_PREFIX"
+        mkdir -p "$state"
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        paths=$(printf '%s\n' \
+          "$cargo_home/registry/index" \
+          "$cargo_home/registry/cache" \
+          "$cargo_home/git/db" \
+          "$workspace/$TARGET_DIR" \
+          "$state/source-times")
+        if [ -n "$EXTRA_PATHS" ]; then
+          paths="$paths"$'\n'"$EXTRA_PATHS"
+        fi
+        {
+          echo "RUST_BUILD_CACHE_KEY=$KEY_PREFIX-$RUNNER_OS-$RUNNER_ARCH-$toolchain-$GITHUB_SHA"
+          echo "RUST_BUILD_CACHE_BRANCH_KEY_PREFIX=$KEY_PREFIX-$RUNNER_OS-$RUNNER_ARCH-"
+          echo "RUST_BUILD_CACHE_WORKSPACE=$workspace"
+          echo "RUST_BUILD_CACHE_TARGET_DIR=$workspace/$TARGET_DIR"
+          echo "RUST_BUILD_CACHE_SOURCE_TIMES=$state/source-times/record.json"
+          echo "RUST_BUILD_CACHE_MESSAGES=$state/cargo-messages.json"
+          echo "RUST_BUILD_CACHE_PATHS<<RUST_BUILD_CACHE_PATHS_END"
+          echo "$paths"
+          echo "RUST_BUILD_CACHE_PATHS_END"
+        } >> "$GITHUB_ENV"
+        echo "restore-key-prefix=$KEY_PREFIX-$RUNNER_OS-$RUNNER_ARCH-$toolchain-" >> "$GITHUB_OUTPUT"
+
+    # Each commit's cache has its own key, so this finds the newest one saved for the branch, or for a
+    # pull request's base branch.
+    - name: Restore the newest cache
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.RUST_BUILD_CACHE_PATHS }}
+        key: ${{ env.RUST_BUILD_CACHE_KEY }}
+        restore-keys: ${{ steps.names.outputs.restore-key-prefix }}
+
+    - name: Restore the cached build's times on unchanged source files
+      shell: bash
+      working-directory: ${{ inputs.workspace }}
+      env:
+        SCRIPTS: ${{ github.action_path }}/../scripts
+        CLIPPY: ${{ inputs.clippy }}
+        SQLX: ${{ inputs.sqlx }}
+      run: |
+        options=()
+        if [ "$CLIPPY" = true ]; then
+          options+=(--clippy-manifest "$RUST_BUILD_CACHE_WORKSPACE/Cargo.toml")
+        fi
+        if [ "$SQLX" = true ]; then
+          options+=(--sqlx)
+        fi
+        python3 "$SCRIPTS/restore_source_times.py" "${options[@]}" "$RUST_BUILD_CACHE_SOURCE_TIMES"

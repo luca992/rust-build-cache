@@ -1,0 +1,79 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  KEY_PREFIX: test-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  first-build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./restore
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          workspace: tests/fixture
+
+      - name: Build
+        working-directory: tests/fixture
+        run: cargo build --message-format json-render-diagnostics > "$RUST_BUILD_CACHE_MESSAGES"
+
+      - uses: ./save
+        id: save
+
+      - name: Check that the build was saved
+        run: test "${{ steps.save.outputs.saved }}" = true
+
+  rebuild-from-cache:
+    needs: first-build
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./restore
+        id: restore
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          workspace: tests/fixture
+
+      - name: Check that the first build's cache was restored
+        run: test -n "${{ steps.restore.outputs.restored-key }}"
+
+      - name: Build again after a fresh checkout
+        working-directory: tests/fixture
+        run: cargo build --message-format json-render-diagnostics > "$RUST_BUILD_CACHE_MESSAGES"
+
+      - uses: ./save
+        id: save
+
+      - name: Check that the build compiled nothing
+        run: test "${{ steps.save.outputs.rebuilt }}" = 0
+
+  delete-test-caches:
+    needs: rebuild-from-cache
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete this run's caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for id in $(gh cache list --key "$KEY_PREFIX-" --limit 100 --json id --jq '.[].id'); do
+            gh cache delete "$id"
+          done
