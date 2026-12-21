@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: OWNER/rust-build-cache/restore@v1
+      - uses: luca992/rust-build-cache/restore@v1
         with:
           key-prefix: tests
 
@@ -39,7 +39,7 @@ jobs:
       - run: cargo test
 
       # A pull request's cache is readable only by that pull request, so save from branch pushes.
-      - uses: OWNER/rust-build-cache/save@v1
+      - uses: luca992/rust-build-cache/save@v1
         if: ${{ !cancelled() && github.event_name == 'push' && steps.build.outcome == 'success' }}
 ```
 
