@@ -1,0 +1,56 @@
+name: Save Rust build cache
+description: >-
+  Saves the cargo build under this commit's key when the build compiled something, after deleting the
+  builds and downloads it no longer uses, then deletes the branch's older caches.
+
+inputs:
+  delete-older:
+    description: Deletes the branch's older caches with the same key prefix once this one is saved. Needs `actions write`.
+    default: 'true'
+  token:
+    description: The token used to delete older caches.
+    default: ${{ github.token }}
+
+outputs:
+  rebuilt:
+    description: How many units the recorded cargo builds compiled rather than reused.
+    value: ${{ steps.prune.outputs.rebuilt }}
+  saved:
+    description: Whether a cache was saved.
+    value: ${{ steps.save.outcome == 'success' }}
+
+runs:
+  using: composite
+  steps:
+    # A build that compiled nothing left the restored cache as it was, so there is nothing new to save.
+    - name: Delete earlier builds and downloads so the saved cache holds only this build
+      id: prune
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        SCRIPTS: ${{ github.action_path }}/../scripts
+      run: python3 "$SCRIPTS/prepare_save.py"
+
+    - name: Save the cache
+      id: save
+      if: ${{ !cancelled() && steps.prune.outputs.rebuilt != '0' }}
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RUST_BUILD_CACHE_PATHS }}
+        key: ${{ env.RUST_BUILD_CACHE_KEY }}
+
+    - name: Delete the branch's older caches
+      if: ${{ !cancelled() && steps.save.outcome == 'success' && inputs.delete-older == 'true' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        if ! older=$(gh cache list --ref "$GITHUB_REF" --key "$RUST_BUILD_CACHE_BRANCH_KEY_PREFIX" --limit 100 \
+          --json id,key --jq '.[] | select(.key != env.RUST_BUILD_CACHE_KEY) | .id'); then
+          echo "::warning::Could not list the branch's caches to delete the older ones"
+          exit 0
+        fi
+        for id in $older; do
+          gh cache delete "$id" || echo "::warning::Could not delete cache $id; the job needs actions: write"
+        done
